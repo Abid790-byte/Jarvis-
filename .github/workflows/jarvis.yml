@@ -1,0 +1,229 @@
+name: Build Jarvis
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/jarvis/app
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.jarvis.app'
+              compileSdk 34
+              defaultConfig { applicationId 'com.jarvis.app'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+            <queries>
+              <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+              <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+            </queries>
+            <application android:label="Jarvis" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/jarvis/app/MainActivity.java <<'EOF'
+          package com.jarvis.app;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.ResolveInfo;
+          import android.hardware.camera2.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.AlarmClock;
+          import android.speech.RecognizerIntent;
+          import android.speech.tts.TextToSpeech;
+          import android.widget.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+          import java.util.regex.*;
+          import org.json.*;
+
+          public class MainActivity extends Activity {
+              static final String MODEL = "gemini-3.5-flash-lite";
+              TextView log; ScrollView scroll; EditText input; TextToSpeech tts;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(32, 32, 32, 32);
+                  log = new TextView(this);
+                  log.setTextSize(17);
+                  scroll = new ScrollView(this);
+                  scroll.addView(log);
+                  root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+                  input = new EditText(this);
+                  input.setHint("Ask Jarvis...");
+                  root.addView(input);
+                  button(root, "Send", () -> { handle(input.getText().toString()); input.setText(""); });
+                  button(root, "Speak", () -> {
+                      Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                      i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                      try { startActivityForResult(i, 1); } catch (Exception e) { say("Voice input isn't available."); }
+                  });
+                  button(root, "API key", this::askKey);
+                  setContentView(root);
+                  tts = new TextToSpeech(this, s -> {});
+                  say("Hello, I'm Jarvis. How can I help?");
+              }
+
+              void button(LinearLayout root, String name, Runnable action) {
+                  Button x = new Button(this);
+                  x.setText(name);
+                  x.setOnClickListener(v -> action.run());
+                  root.addView(x);
+              }
+
+              @Override protected void onActivityResult(int req, int res, Intent d) {
+                  if (req == 1 && res == RESULT_OK && d != null)
+                      handle(d.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).get(0));
+              }
+
+              void say(String s) {
+                  log.append("Jarvis: " + s + "\n\n");
+                  scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
+                  if (tts != null) tts.speak(s, TextToSpeech.QUEUE_ADD, null, "j");
+              }
+
+              void handle(String text) {
+                  String t = text.trim().toLowerCase(Locale.US).replace("a.m.", "am").replace("p.m.", "pm");
+                  if (t.isEmpty()) return;
+                  log.append("You: " + text + "\n\n");
+                  try {
+                      Matcher alarm = Pattern.compile("^(?:set )?(?:an )?alarm (?:for |at )?(\\d{1,2})(?::(\\d\\d))?\\s*(am|pm)?$").matcher(t);
+                      Matcher timer = Pattern.compile("^(?:set )?(?:a )?timer (?:for )?(\\d+) (second|minute|hour)s?$").matcher(t);
+                      if (alarm.find()) {
+                          int h = Integer.parseInt(alarm.group(1));
+                          int m = alarm.group(2) == null ? 0 : Integer.parseInt(alarm.group(2));
+                          if (alarm.group(3) != null) h = h % 12 + (alarm.group(3).equals("pm") ? 12 : 0);
+                          startActivity(new Intent(AlarmClock.ACTION_SET_ALARM)
+                              .putExtra(AlarmClock.EXTRA_HOUR, h).putExtra(AlarmClock.EXTRA_MINUTES, m));
+                          say("Opening the alarm for you.");
+                      } else if (timer.find()) {
+                          int n = Integer.parseInt(timer.group(1));
+                          int unit = timer.group(2).equals("hour") ? 3600 : timer.group(2).equals("minute") ? 60 : 1;
+                          startActivity(new Intent(AlarmClock.ACTION_SET_TIMER).putExtra(AlarmClock.EXTRA_LENGTH, n * unit));
+                          say("Starting the timer.");
+                      } else if (t.matches(".*\\b(torch|flashlight)\\b.*") && t.matches(".*\\b(on|off)\\b.*")) {
+                          torch(!t.matches(".*\\boff\\b.*"));
+                      } else if (t.contains("my battery") || t.startsWith("battery")) {
+                          BatteryManager bm = (BatteryManager) getSystemService(BATTERY_SERVICE);
+                          say("Battery is at " + bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) + " percent.");
+                      } else if (t.matches("^(call|dial|open dialer).*")) {
+                          String num = t.replaceAll("[^0-9+]", "");
+                          startActivity(new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + num)));
+                          say("Opening the dialer.");
+                      } else if (t.startsWith("open ")) {
+                          open(t.substring(5));
+                      } else {
+                          ask(text);
+                      }
+                  } catch (Exception e) {
+                      say("I couldn't do that on this phone.");
+                  }
+              }
+
+              void torch(boolean on) throws Exception {
+                  CameraManager cm = (CameraManager) getSystemService(CAMERA_SERVICE);
+                  for (String id : cm.getCameraIdList()) {
+                      if (Boolean.TRUE.equals(cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE))) {
+                          cm.setTorchMode(id, on);
+                          say(on ? "Torch on." : "Torch off.");
+                          return;
+                      }
+                  }
+                  say("I can't find a flash.");
+              }
+
+              void open(String name) {
+                  Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  String found = null;
+                  for (ResolveInfo r : getPackageManager().queryIntentActivities(main, 0)) {
+                      String label = r.loadLabel(getPackageManager()).toString().toLowerCase(Locale.US);
+                      if (label.equals(name)) { found = r.activityInfo.packageName; break; }
+                      if (found == null && label.contains(name)) found = r.activityInfo.packageName;
+                  }
+                  if (found == null) { say("I couldn't find " + name + "."); return; }
+                  say("Opening " + name + ".");
+                  startActivity(getPackageManager().getLaunchIntentForPackage(found));
+              }
+
+              void askKey() {
+                  EditText e = new EditText(this);
+                  new AlertDialog.Builder(this).setTitle("Paste your Gemini API key").setView(e)
+                      .setPositiveButton("Save", (d, w) -> getPreferences(0).edit()
+                          .putString("key", e.getText().toString().trim()).apply())
+                      .show();
+              }
+
+              void ask(String q) {
+                  String key = getPreferences(0).getString("key", "");
+                  if (key.isEmpty()) { say("Add your API key first."); return; }
+                  new Thread(() -> {
+                      String answer;
+                      try {
+                          HttpURLConnection c = (HttpURLConnection) new URL(
+                              "https://generativelanguage.googleapis.com/v1beta/models/" + MODEL + ":generateContent").openConnection();
+                          c.setRequestProperty("Content-Type", "application/json");
+                          c.setRequestProperty("x-goog-api-key", key);
+                          c.setDoOutput(true);
+                          c.setConnectTimeout(15000);
+                          c.setReadTimeout(60000);
+                          JSONObject part = new JSONObject().put("text", "You are Jarvis, a phone assistant. Reply briefly in plain text. " + q);
+                          JSONObject body = new JSONObject().put("contents", new JSONArray()
+                              .put(new JSONObject().put("parts", new JSONArray().put(part))));
+                          try (OutputStream o = c.getOutputStream()) { o.write(body.toString().getBytes("UTF-8")); }
+                          if (c.getResponseCode() != 200) {
+                              answer = "The AI returned error " + c.getResponseCode() + ".";
+                          } else {
+                              Scanner s = new Scanner(c.getInputStream(), "UTF-8").useDelimiter("\\A");
+                              answer = new JSONObject(s.next()).getJSONArray("candidates").getJSONObject(0)
+                                  .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text");
+                          }
+                      } catch (Exception e) {
+                          answer = "I couldn't reach the AI. Check your internet.";
+                      }
+                      String out = answer;
+                      runOnUiThread(() -> say(out));
+                  }).start();
+              }
+
+              @Override protected void onDestroy() {
+                  if (tts != null) tts.shutdown();
+                  super.onDestroy();
+              }
+          }
+          EOF
+      - name: Build APK
+        run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis-apk
+          path: app/build/outputs/apk/debug/app-debug.apk

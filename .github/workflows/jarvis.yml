@@ -732,9 +732,7 @@ jobs:
 
               void say(String s) {
                   runOnUiThread(() -> {
-                      log.append("Jarvis: " + s + "
-
-");
+                      log.append("Jarvis: " + s + "\n\n");
                       scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
                   });
                   if (tts != null) tts.speak(s, TextToSpeech.QUEUE_ADD, null, "j");
@@ -743,12 +741,10 @@ jobs:
               void handle(String text) {
                   String t = text.trim().toLowerCase(Locale.US).replace("a.m.", "am").replace("p.m.", "pm");
                   if (t.isEmpty()) return;
-                  log.append("You: " + text + "
-
-");
+                  log.append("You: " + text + "\n\n");
                   try {
-                      Matcher alarm = Pattern.compile("^(?:set )?(?:an )?alarm (?:for |at )?(\d{1,2})(?::(\d\d))?\s*(am|pm)?$").matcher(t);
-                      Matcher timer = Pattern.compile("^(?:set )?(?:a )?timer (?:for )?(\d+) (second|minute|hour)s?$").matcher(t);
+                      Matcher alarm = Pattern.compile("^(?:set )?(?:an )?alarm (?:for |at )?(\\d{1,2})(?::(\\d\\d))?\\s*(am|pm)?$").matcher(t);
+                      Matcher timer = Pattern.compile("^(?:set )?(?:a )?timer (?:for )?(\\d+) (second|minute|hour)s?$").matcher(t);
                       if (alarm.find()) {
                           int h = Integer.parseInt(alarm.group(1));
                           int m = alarm.group(2) == null ? 0 : Integer.parseInt(alarm.group(2));
@@ -770,8 +766,8 @@ jobs:
                           runScreenAction("scroll_up");
                       } else if (t.equals("refresh") || t.contains("refresh page") || t.contains("refresh screen")) {
                           runScreenAction("refresh");
-                      } else if (t.matches(".*\b(torch|flashlight)\b.*") && t.matches(".*\b(on|off)\b.*")) {
-                          torch(!t.matches(".*\boff\b.*"));
+                      } else if (t.matches(".*\\b(torch|flashlight)\\b.*") && t.matches(".*\\b(on|off)\\b.*")) {
+                          torch(!t.matches(".*\\boff\\b.*"));
                       } else if (t.matches("^(scan|check)( my)? phone$")) {
                           say(Health.report(this));
                       } else if (t.matches("^(free( up)?|check)( my)? storage$")) {
@@ -850,7 +846,7 @@ jobs:
                           if (c.getResponseCode() != 200) {
                               answer = "The AI returned error " + c.getResponseCode() + ".";
                           } else {
-                              Scanner s = new Scanner(c.getInputStream(), "UTF-8").useDelimiter("\A");
+                              Scanner s = new Scanner(c.getInputStream(), "UTF-8").useDelimiter("\\A");
                               answer = new JSONObject(s.next()).getJSONArray("candidates").getJSONObject(0)
                                   .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text");
                           }

@@ -25,14 +25,19 @@ jobs:
           android {
               namespace 'com.jarvis.app'
               compileSdk 34
-              defaultConfig { applicationId 'com.jarvis.app'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+              defaultConfig { applicationId 'com.jarvis.app'; minSdk 26; targetSdk 34; versionCode 2; versionName '2.0' }
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.INTERNET"/>
             <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+            <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"/>
+            <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
             <queries>
+              <intent><action android:name="android.speech.RecognitionService"/></intent>
               <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
               <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
             </queries>
@@ -67,13 +72,15 @@ jobs:
 
           public class MainActivity extends Activity {
               static final String MODEL = "gemini-3.5-flash-lite";
-              TextView log; ScrollView scroll; EditText input; TextToSpeech tts;
+              TextView log; ScrollView scroll; EditText input; TextToSpeech tts; Orb orb;
 
               @Override protected void onCreate(Bundle b) {
                   super.onCreate(b);
                   LinearLayout root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
                   root.setPadding(32, 32, 32, 32);
+                  orb = new Orb(this);
+                  root.addView(orb, new LinearLayout.LayoutParams(-1, 420));
                   log = new TextView(this);
                   log.setTextSize(17);
                   scroll = new ScrollView(this);
@@ -83,14 +90,18 @@ jobs:
                   input.setHint("Ask Jarvis...");
                   root.addView(input);
                   button(root, "Send", () -> { handle(input.getText().toString()); input.setText(""); });
-                  button(root, "Speak", () -> {
-                      Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-                      i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-                      try { startActivityForResult(i, 1); } catch (Exception e) { say("Voice input isn't available."); }
-                  });
+                  button(root, "Speak", this::listen);
+                  button(root, "Scan my phone", () -> say(Health.report(this)));
+                  button(root, "Biggest apps", () -> Health.apps(this));
+                  button(root, "Biggest files", () -> Health.files(this));
                   button(root, "API key", this::askKey);
                   setContentView(root);
                   tts = new TextToSpeech(this, s -> {});
+                  tts.setOnUtteranceProgressListener(new android.speech.tts.UtteranceProgressListener() {
+                      public void onStart(String id) { orb.state = 3; }
+                      public void onDone(String id) { orb.state = 0; }
+                      public void onError(String id) { orb.state = 0; }
+                  });
                   say("Hello, I'm Jarvis. How can I help?");
               }
 
@@ -101,9 +112,30 @@ jobs:
                   root.addView(x);
               }
 
-              @Override protected void onActivityResult(int req, int res, Intent d) {
-                  if (req == 1 && res == RESULT_OK && d != null)
-                      handle(d.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).get(0));
+              void listen() {
+                  if (checkSelfPermission("android.permission.RECORD_AUDIO") != 0) {
+                      requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 1);
+                      return;
+                  }
+                  if (!android.speech.SpeechRecognizer.isRecognitionAvailable(this)) { say("Voice input isn't available."); return; }
+                  tts.stop();
+                  android.speech.SpeechRecognizer r = android.speech.SpeechRecognizer.createSpeechRecognizer(this);
+                  r.setRecognitionListener(new android.speech.RecognitionListener() {
+                      public void onReadyForSpeech(Bundle b) { orb.state = 1; }
+                      public void onResults(Bundle b) {
+                          orb.state = 0; r.destroy();
+                          handle(b.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION).get(0));
+                      }
+                      public void onError(int e) { orb.state = 0; r.destroy(); say("I didn't catch that."); }
+                      public void onBeginningOfSpeech() {}
+                      public void onRmsChanged(float v) {}
+                      public void onBufferReceived(byte[] b) {}
+                      public void onEndOfSpeech() { orb.state = 2; }
+                      public void onPartialResults(Bundle b) {}
+                      public void onEvent(int t, Bundle b) {}
+                  });
+                  r.startListening(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM));
               }
 
               void say(String s) {
@@ -133,6 +165,10 @@ jobs:
                           say("Starting the timer.");
                       } else if (t.matches(".*\\b(torch|flashlight)\\b.*") && t.matches(".*\\b(on|off)\\b.*")) {
                           torch(!t.matches(".*\\boff\\b.*"));
+                      } else if (t.matches("^(scan|check)( my)? phone$")) {
+                          say(Health.report(this));
+                      } else if (t.matches("^(free( up)?|check)( my)? storage$")) {
+                          Health.apps(this);
                       } else if (t.contains("my battery") || t.startsWith("battery")) {
                           BatteryManager bm = (BatteryManager) getSystemService(BATTERY_SERVICE);
                           say("Battery is at " + bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) + " percent.");
@@ -186,6 +222,8 @@ jobs:
               void ask(String q) {
                   String key = getPreferences(0).getString("key", "");
                   if (key.isEmpty()) { say("Add your API key first."); return; }
+                  orb.state = 2;
+                  String info = Health.report(this);
                   new Thread(() -> {
                       String answer;
                       try {
@@ -196,7 +234,7 @@ jobs:
                           c.setDoOutput(true);
                           c.setConnectTimeout(15000);
                           c.setReadTimeout(60000);
-                          JSONObject part = new JSONObject().put("text", "You are Jarvis, a phone assistant. Reply briefly in plain text. " + q);
+                          JSONObject part = new JSONObject().put("text", "You are Jarvis, a phone assistant. Reply briefly in plain text. Phone status: " + info + " User: " + q);
                           JSONObject body = new JSONObject().put("contents", new JSONArray()
                               .put(new JSONObject().put("parts", new JSONArray().put(part))));
                           try (OutputStream o = c.getOutputStream()) { o.write(body.toString().getBytes("UTF-8")); }
@@ -218,6 +256,137 @@ jobs:
               @Override protected void onDestroy() {
                   if (tts != null) tts.shutdown();
                   super.onDestroy();
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/jarvis/app/Orb.java <<'EOF'
+          package com.jarvis.app;
+          import android.content.Context;
+          import android.graphics.*;
+          import android.view.View;
+
+          public class Orb extends View {
+              volatile int state; // 0 idle, 1 listening, 2 thinking, 3 speaking
+              final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              public Orb(Context c) { super(c); }
+              @Override protected void onDraw(Canvas c) {
+                  float x = getWidth() / 2f, y = getHeight() / 2f, r = y * 0.45f;
+                  double t = System.currentTimeMillis() / 1000.0;
+                  float pulse = 1 + (float) Math.sin(t * (state == 1 ? 9 : 2)) * (state == 1 ? 0.2f : 0.05f);
+                  int color = state == 1 ? 0xFF00FFB0 : state == 2 ? 0xFFFFB000 : 0xFF00C8FF;
+                  p.setStyle(Paint.Style.FILL);
+                  p.setShader(new RadialGradient(x, y, r * 1.6f * pulse, new int[]{Color.WHITE, color, 0}, null, Shader.TileMode.CLAMP));
+                  c.drawCircle(x, y, r * 1.6f * pulse, p);
+                  p.setShader(null);
+                  p.setStyle(Paint.Style.STROKE);
+                  p.setStrokeWidth(8);
+                  p.setColor(color);
+                  float spin = (float) (t * (state == 2 ? 360 : 45) % 360);
+                  RectF ring = new RectF(x - r * 1.5f, y - r * 1.5f, x + r * 1.5f, y + r * 1.5f);
+                  for (int i = 0; i < 3; i++) c.drawArc(ring, spin + i * 120, 70, false, p);
+                  if (state == 3) for (int i = 0; i < 3; i++) {
+                      float w = (float) ((t + i / 3.0) % 1);
+                      p.setAlpha((int) (255 * (1 - w)));
+                      c.drawCircle(x, y, r * (1 + w * 1.2f), p);
+                  }
+                  postInvalidateOnAnimation();
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/jarvis/app/Health.java <<'EOF'
+          package com.jarvis.app;
+          import android.app.*;
+          import android.app.usage.*;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.database.Cursor;
+          import android.net.*;
+          import android.os.*;
+          import android.os.storage.StorageManager;
+          import android.provider.*;
+          import java.util.*;
+
+          class Health {
+              static String gb(long b) { return String.format(Locale.US, "%.2f GB", b / 1e9); }
+
+              static String report(Context c) {
+                  ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
+                  ((ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE)).getMemoryInfo(m);
+                  StatFs s = new StatFs(Environment.getDataDirectory().getPath());
+                  Intent bat = c.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                  float temp = bat.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f;
+                  int level = bat.getIntExtra(BatteryManager.EXTRA_LEVEL, 0);
+                  ConnectivityManager cm = (ConnectivityManager) c.getSystemService(Context.CONNECTIVITY_SERVICE);
+                  NetworkCapabilities n = cm.getNetworkCapabilities(cm.getActiveNetwork());
+                  boolean online = n != null && n.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                  String out = Build.MANUFACTURER + " " + Build.MODEL + ", Android " + Build.VERSION.RELEASE
+                      + ". Storage free " + gb(s.getAvailableBytes()) + " of " + gb(s.getTotalBytes())
+                      + ". RAM free " + gb(m.availMem) + " of " + gb(m.totalMem)
+                      + ". Battery " + level + "%, " + temp + " C. Internet " + (online ? "working." : "not working.");
+                  String bad = "";
+                  if (s.getAvailableBytes() < s.getTotalBytes() / 10) bad += " Storage is nearly full: check Biggest apps and files.";
+                  if (m.lowMemory) bad += " Memory is low: close apps you aren't using.";
+                  if (temp >= 42) bad += " Phone is hot: stop charging or gaming for a while.";
+                  if (level <= 20) bad += " Battery is low: charge now.";
+                  if (!online) bad += " Check Wi-Fi or mobile data.";
+                  return out + (bad.isEmpty() ? " No problems found in these checks." : bad);
+              }
+
+              static void list(Activity a, String title, List<String> names, List<Intent> go) {
+                  new AlertDialog.Builder(a).setTitle(title)
+                      .setItems(names.toArray(new String[0]), (d, i) -> {
+                          try { a.startActivity(go.get(i)); } catch (Exception e) { Toast.makeText(a, "Can't open this", 0).show(); }
+                      })
+                      .setNeutralButton("Storage settings", (d, w) -> a.startActivity(new Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)))
+                      .show();
+              }
+
+              static void apps(Activity a) {
+                  AppOpsManager ops = (AppOpsManager) a.getSystemService(Context.APP_OPS_SERVICE);
+                  if (ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, android.os.Process.myUid(), a.getPackageName()) != 0) {
+                      Toast.makeText(a, "Allow usage access for Jarvis, then tap again", 1).show();
+                      a.startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS));
+                      return;
+                  }
+                  new Thread(() -> {
+                      PackageManager pm = a.getPackageManager();
+                      StorageStatsManager sm = (StorageStatsManager) a.getSystemService(Context.STORAGE_STATS_SERVICE);
+                      List<Object[]> rows = new ArrayList<>();
+                      for (ApplicationInfo i : pm.getInstalledApplications(0)) try {
+                          StorageStats st = sm.queryStatsForPackage(StorageManager.UUID_DEFAULT, i.packageName, android.os.Process.myUserHandle());
+                          rows.add(new Object[]{st.getAppBytes() + st.getDataBytes(), i.loadLabel(pm).toString(), i.packageName});
+                      } catch (Exception e) { }
+                      rows.sort((x, y) -> Long.compare((Long) y[0], (Long) x[0]));
+                      List<String> names = new ArrayList<>();
+                      List<Intent> go = new ArrayList<>();
+                      for (Object[] r : rows.subList(0, Math.min(15, rows.size()))) {
+                          names.add(r[1] + "  " + gb((Long) r[0]));
+                          go.add(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + r[2])));
+                      }
+                      a.runOnUiThread(() -> list(a, "Biggest apps", names, go));
+                  }).start();
+              }
+
+              static void files(Activity a) {
+                  if (Build.VERSION.SDK_INT < 30) { Toast.makeText(a, "Needs Android 11 or newer", 1).show(); return; }
+                  if (!Environment.isExternalStorageManager()) {
+                      Toast.makeText(a, "Allow file access, then tap again", 1).show();
+                      a.startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + a.getPackageName())));
+                      return;
+                  }
+                  List<String> names = new ArrayList<>();
+                  List<Intent> go = new ArrayList<>();
+                  Uri base = MediaStore.Files.getContentUri("external");
+                  try (Cursor c = a.getContentResolver().query(base, new String[]{"_id", "_display_name", "_size", "mime_type"},
+                          "mime_type IS NOT NULL", null, "_size DESC")) {
+                      while (c.moveToNext() && names.size() < 15) {
+                          names.add(c.getString(1) + "  " + gb(c.getLong(2)));
+                          go.add(new Intent(Intent.ACTION_VIEW)
+                              .setDataAndType(ContentUris.withAppendedId(base, c.getLong(0)), c.getString(3))
+                              .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+                      }
+                  }
+                  list(a, "Biggest files", names, go);
               }
           }
           EOF
